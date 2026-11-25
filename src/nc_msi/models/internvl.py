@@ -2,7 +2,7 @@ import inspect
 
 import torch
 
-from .training import assistant_nll
+from ..interventions.training import assistant_nll
 
 
 class InternVL35Target:

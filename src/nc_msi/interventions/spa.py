@@ -1,4 +1,4 @@
-from .safe_adamw import SafeAdamW
+from ..optimizers.safe_adamw import SafeAdamW
 from .training import train_selected
 
 

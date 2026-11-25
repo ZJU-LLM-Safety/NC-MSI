@@ -3,8 +3,8 @@ import random
 
 import torch
 
-from .gradients import collect_gradients
-from .policy_gradient import response_log_probability
+from ..runtime.gradients import collect_gradients
+from ..identification.policy_gradient import response_log_probability
 
 
 def assistant_nll(response_logits, response_ids):

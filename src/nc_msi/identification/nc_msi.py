@@ -4,7 +4,7 @@ import math
 
 import torch
 
-from .gradients import accumulation_dtype, collect_gradients
+from ..runtime.gradients import accumulation_dtype, collect_gradients
 
 
 _CHUNK_SIZE = 1 << 20

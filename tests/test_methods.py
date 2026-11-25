@@ -85,7 +85,7 @@ class NCMSITests(unittest.TestCase):
 
     def test_ties_across_tensors_and_chunks(self):
         scores = {"z": torch.zeros(3), "a": torch.zeros(7)}
-        with patch("nc_msi.selection._CHUNK_SIZE", 3):
+        with patch("nc_msi.identification.selection._CHUNK_SIZE", 3):
             top = select_nc_msi_coordinates(scores, 0.4, largest=True)
             bottom = select_nc_msi_coordinates(scores, 0.4, largest=False)
             self.assertEqual(top["a"].tolist(), [0, 1, 2, 3])
@@ -202,7 +202,7 @@ class InterventionTests(unittest.TestCase):
         self.assertAlmostEqual(optimizer.last_diagnostics["nominal_euclidean_coefficient"], 0.01 * float(coefficient))
 
     def test_low_precision_updates_accumulate_on_selected_master_weights(self):
-        from nc_msi.safe_adamw import MaskedAdamW
+        from nc_msi.optimizers.masked_adamw import MaskedAdamW
 
         initial = torch.tensor([0.125, 0.125], dtype=torch.bfloat16)
         parameter = torch.nn.Parameter(initial.clone())

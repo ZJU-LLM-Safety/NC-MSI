@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "Please cite the accompanying manuscript if you use this software."
 title: "NC-MSI, SET, and SPA"
 type: software
-version: 0.2.0
+version: 0.3.0
 authors:
   - family-names: Wu
     given-names: Zefeng

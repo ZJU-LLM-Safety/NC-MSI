@@ -1,0 +1,27 @@
+[identify]
+method = "jd"
+n = 50
+k = 4
+gamma = 0.01
+b = 4
+tau = 0.3
+max_new_tokens = 128
+set_ratio = 0.01
+spa_ratio = 0.10
+seed = 42
+
+[set]
+steps = 100
+grad_accum = 8
+lr = 2e-5
+weight_decay = 0.001
+warmup_ratio = 0.0
+seed = 42
+
+[spa]
+steps = 1000
+grad_accum = 4
+lr = 2e-5
+weight_decay = 0.001
+warmup_ratio = 0.0
+seed = 42

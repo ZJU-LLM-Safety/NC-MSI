@@ -3,13 +3,13 @@ from unittest.mock import patch
 
 import torch
 
-from nc_msi.selection import select_nc_msi_tails
+from nc_msi.identification.selection import select_nc_msi_tails
 
 
 class SelectionTests(unittest.TestCase):
     def test_both_tails_break_ties_without_overlap(self):
         scores = {"z": torch.zeros(3), "a": torch.zeros(7)}
-        with patch("nc_msi.selection._CHUNK_SIZE", 3):
+        with patch("nc_msi.identification.selection._CHUNK_SIZE", 3):
             top, bottom = select_nc_msi_tails(scores, top_ratio=0.4, bottom_ratio=0.6)
         self.assertEqual(top["a"].tolist(), [0, 1, 2, 3])
         self.assertEqual(bottom["a"].tolist(), [4, 5, 6])
@@ -27,7 +27,7 @@ class SelectionTests(unittest.TestCase):
             for name, tensor in values.items()
             for index, score in enumerate((tensor.float() * scales[name]).flatten().abs())
         )
-        with patch("nc_msi.selection._CHUNK_SIZE", 3):
+        with patch("nc_msi.identification.selection._CHUNK_SIZE", 3):
             top, bottom = select_nc_msi_tails(values, top_ratio=0.24, bottom_ratio=0.48, score_scales=scales)
         for results, expected in ((top, ordered[:6]), (bottom, ordered[-12:])):
             self.assertEqual(

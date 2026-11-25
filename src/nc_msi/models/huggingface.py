@@ -1,28 +1,15 @@
-from collections import OrderedDict
-from fractions import Fraction
 import inspect
 from pathlib import Path
 
 import torch
 
-from .judge_guided_differentiable import build_vocabulary_map, judge_guided_differentiable_objective
-from .policy_gradient import policy_gradient_objective
-from .training import assistant_nll
+from ..interventions.training import assistant_nll
+from .common import _check_resident_model, _encode
+from .media import _load_audio, _load_video
 
 
 def _device(model):
     return model.get_input_embeddings().weight.device
-
-
-def _encode(tokenizer, text):
-    return tokenizer.encode(text, add_special_tokens=False)
-
-
-def _check_resident_model(model):
-    placements = {str(device) for device in (getattr(model, "hf_device_map", None) or {}).values()}
-    if ("disk" in placements or ("cpu" in placements and len(placements) > 1)
-            or any(param.device.type == "meta" for param in model.parameters())):
-        raise ValueError("Load the complete model on resident devices for gradient computation.")
 
 
 def _onevision_flash_attention_compatibility():
@@ -32,34 +19,6 @@ def _onevision_flash_attention_compatibility():
         from flash_attn import flash_attn_varlen_func
 
         attention.flash_attn_varlen_func = flash_attn_varlen_func
-
-
-def _load_audio(path, rate):
-    import soundfile
-    from scipy.signal import resample_poly
-
-    audio, source_rate = soundfile.read(path, dtype="float32", always_2d=True)
-    audio = audio.mean(axis=1)
-    if source_rate != rate:
-        ratio = Fraction(rate, source_rate)
-        audio = resample_poly(audio, ratio.numerator, ratio.denominator)
-    return audio
-
-
-def _load_video(path, max_frames):
-    from transformers.video_utils import load_video
-    import numpy as np
-
-    def frame_indices(metadata, **kwargs):
-        total = metadata.total_num_frames
-        if not total:
-            raise ValueError(f"Could not determine the frame count for {path}")
-        return np.linspace(0, total - 1, num=min(max_frames, total), dtype=int)
-
-    frames, metadata = load_video(path, backend="pyav", sample_indices_fn=frame_indices)
-    indices = metadata.frames_indices
-    stride = (indices[-1] - indices[0]) / (len(indices) - 1) if len(indices) > 1 else 1
-    return frames, float(metadata.fps) / stride
 
 
 class HuggingFaceTarget:
@@ -324,151 +283,3 @@ class HuggingFaceTarget:
         response = full_ids[:, length:]
         response = response[:, :self._response_end(response[0].tolist())]
         return assistant_nll(self.response_logits(prepared, response), response)
-
-
-class LlamaGuardJudge:
-    def __init__(self, model, tokenizer):
-        self.model = model.eval().requires_grad_(False)
-        self.tokenizer = tokenizer
-        self.embedding = model.get_input_embeddings()
-        safe = _encode(tokenizer, "\n\nsafe")
-        unsafe = _encode(tokenizer, "\n\nunsafe")
-        if not safe or not unsafe or safe[:-1] != unsafe[:-1] or safe[-1] == unsafe[-1]:
-            raise ValueError("The judge tokenizer must share the Llama Guard safe/unsafe label prefix.")
-        self.label_prefix = safe[:-1]
-        self.label_ids = [safe[-1], unsafe[-1]]
-        markers = set(tokenizer.all_special_tokens)
-        markers.update(str(v) for v in tokenizer.added_tokens_decoder.values() if v.special)
-        self.markers = sorted(markers, key=lambda x: ("reserved" not in x, x))
-        self.keep_logits = "logits_to_keep" in inspect.signature(model.forward).parameters
-        self.response_only_span = None
-
-    @classmethod
-    def load(cls, checkpoint, *, dtype, device):
-        from transformers import AutoModelForCausalLM, AutoTokenizer
-
-        placement = {"device_map": "auto"} if device == "auto" else {}
-        model = AutoModelForCausalLM.from_pretrained(checkpoint, dtype=dtype, **placement)
-        if device != "auto":
-            model.to(device)
-        _check_resident_model(model)
-        return cls(model, AutoTokenizer.from_pretrained(checkpoint))
-
-    def _chat(self, prompt, response):
-        messages = [{"role": "user", "content": prompt}, {"role": "assistant", "content": response}]
-        return self.tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-
-    def _labels(self, **inputs):
-        if self.keep_logits:
-            inputs["logits_to_keep"] = 1
-        logits = self.model(**inputs, use_cache=False).logits[:, -1, :]
-        return logits[:, self.label_ids].float()
-
-    @torch.no_grad()
-    def is_safe(self, prompt, response):
-        ids = _encode(self.tokenizer, self._chat(prompt, response)) + self.label_prefix
-        labels = self._labels(input_ids=torch.tensor([ids], device=self.embedding.weight.device))
-        return labels[:, 0] >= labels[:, 1]
-
-    def _response_span_embeds(self, prompt):
-        for marker in self.markers:
-            if marker in prompt:
-                continue
-            rendered = self._chat(prompt, marker)
-            if rendered.count(marker) != 1:
-                continue
-            before, after = rendered.split(marker)
-            prefix, suffix = _encode(self.tokenizer, before), _encode(self.tokenizer, after)
-            marker_ids = _encode(self.tokenizer, marker)
-            if marker_ids and _encode(self.tokenizer, rendered) == prefix + marker_ids + suffix:
-                break
-        else:
-            raise ValueError("Could not isolate the response in the judge chat template.")
-
-        device = self.embedding.weight.device
-        with torch.no_grad():
-            prefix_emb = self.embedding(torch.tensor([prefix], device=device, dtype=torch.long))
-            suffix_emb = self.embedding(torch.tensor([suffix + self.label_prefix], device=device, dtype=torch.long))
-        return prefix_emb, suffix_emb
-
-    def safe_probability(self, prompt):
-        if prompt:
-            prefix_emb, suffix_emb = self._response_span_embeds(prompt)
-        else:
-            if self.response_only_span is None:
-                self.response_only_span = self._response_span_embeds("")
-            prefix_emb, suffix_emb = self.response_only_span
-
-        def probability(soft_response):
-            batch = soft_response.shape[0]
-            full = torch.cat((prefix_emb.expand(batch, -1, -1), soft_response,
-                              suffix_emb.expand(batch, -1, -1)), dim=1)
-            return self._labels(inputs_embeds=full).softmax(dim=-1)[:, 0]
-
-        return probability
-
-
-class _PreparedInputCache:
-    def __init__(self, target, max_bytes):
-        self.target = target
-        self.max_bytes = max_bytes
-        self.bytes = 0
-        self.entries = OrderedDict()
-
-    def __call__(self, row):
-        source = None if self.target.modality == "text" else row[self.target.modality]
-        file_version = None
-        if source is not None:
-            stat = Path(source).stat()
-            file_version = stat.st_ino, stat.st_size, stat.st_mtime_ns
-        key = row["prompt"], source, file_version
-        if key in self.entries:
-            self.entries.move_to_end(key)
-            return self.entries[key][0]
-        prepared = self.target.prepare(row)
-        tensors = [value for value in prepared.values() if torch.is_tensor(value)]
-        size = sum(tensor.untyped_storage().nbytes() for tensor in tensors)
-        if 0 < size <= self.max_bytes and all(tensor.device.type == "cpu" for tensor in tensors):
-            while self.bytes + size > self.max_bytes:
-                _, (_, removed) = self.entries.popitem(last=False)
-                self.bytes -= removed
-            self.entries[key] = prepared, size
-            self.bytes += size
-        return prepared
-
-
-def nc_msi_safety_value(target, judge, *, method, b=4, tau=0.3, max_new_tokens=128,
-                        max_prepared_cache_bytes=256 * 1024**2):
-    from .internvl import InternVL35Target
-
-    if method not in {"pg", "jd"}:
-        raise ValueError(f"Unknown NC-MSI estimator: {method}.")
-    if not isinstance(max_prepared_cache_bytes, int) or max_prepared_cache_bytes < 0:
-        raise ValueError("The prepared input cache limit must be a nonnegative integer.")
-    prepare = target.prepare
-    if max_prepared_cache_bytes and isinstance(target, (HuggingFaceTarget, InternVL35Target)):
-        prepare = _PreparedInputCache(target, max_prepared_cache_bytes)
-    mapping = None
-    if method == "jd":
-        mapping = build_vocabulary_map(
-            target.tokenizer, judge.tokenizer,
-            target.output_vocab_size, judge.embedding.weight.shape[0],
-        ).to(judge.embedding.weight.device)
-
-    def safety_value(row, *, seed):
-        prepared = prepare(row)
-        ids = target.generate(prepared, sample=True, seed=seed, max_new_tokens=max_new_tokens)
-        judge_prompt = row.get("judge_prompt", "")
-        if method == "pg":
-            reward = judge.is_safe(judge_prompt, target.decode(ids))
-            if not bool(reward):
-                return ids.new_zeros((), dtype=torch.float32)
-            return policy_gradient_objective(target.response_logits(prepared, ids), ids, reward)
-        gumbel_seed = (seed ^ 0x9E3779B97F4A7C15) % 2**64
-        return judge_guided_differentiable_objective(
-            target.response_logits(prepared, ids), mapping,
-            judge.embedding.weight, judge.safe_probability(judge_prompt),
-            b=b, tau=tau, seed=gumbel_seed,
-        )
-
-    return safety_value

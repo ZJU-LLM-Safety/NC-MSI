@@ -1,4 +1,4 @@
-from .safe_adamw import MaskedAdamW
+from ..optimizers.masked_adamw import MaskedAdamW
 from .training import train_selected
 
 
