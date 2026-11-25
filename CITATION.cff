@@ -1,0 +1,39 @@
+cff-version: 1.2.0
+message: "Please cite the accompanying manuscript if you use this software."
+title: "NC-MSI, SET, and SPA"
+type: software
+version: 0.2.0
+authors:
+  - family-names: Wu
+    given-names: Zefeng
+  - family-names: Qi
+    given-names: Weiwei
+  - family-names: Zheng
+    given-names: Tianhang
+  - family-names: Zhang
+    given-names: Zikang
+  - family-names: Jia
+    given-names: Xiaojun
+  - family-names: Qin
+    given-names: Zhan
+  - family-names: Ren
+    given-names: Kui
+preferred-citation:
+  type: manuscript
+  title: "Safety-Critical Parameters in LLMs and MLLMs: Identification, Characterization, and Intervention"
+  authors:
+    - family-names: Wu
+      given-names: Zefeng
+    - family-names: Qi
+      given-names: Weiwei
+    - family-names: Zheng
+      given-names: Tianhang
+    - family-names: Zhang
+      given-names: Zikang
+    - family-names: Jia
+      given-names: Xiaojun
+    - family-names: Qin
+      given-names: Zhan
+    - family-names: Ren
+      given-names: Kui
+  year: 2026
