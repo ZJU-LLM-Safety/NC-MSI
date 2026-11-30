@@ -3,7 +3,7 @@ import math
 
 import torch
 
-from ..runtime.gradients import accumulation_dtype
+from ..runtime.gradients import accumulation_dtype, scatter_flat_
 
 
 @dataclass
@@ -47,23 +47,29 @@ class MaskedAdamW(torch.optim.Optimizer):
             raise ValueError("Coordinate indices reference unknown trainable parameters.")
         selection = {}
         for name, p in self.parameter_of.items():
+            index_dtype = torch.int32 if p.numel() <= (1 << 31) - 1 else torch.int64
             if masks is not None:
                 mask = torch.as_tensor(masks[name], device="cpu")
                 if mask.dtype != torch.bool or mask.shape != p.shape:
                     raise ValueError(f"{name}: expected a boolean mask with shape {tuple(p.shape)}.")
-                index = mask.reshape(-1).nonzero(as_tuple=True)[0]
+                index = mask.reshape(-1).nonzero(as_tuple=True)[0].to(index_dtype)
             elif indices is not None:
-                index = torch.as_tensor(indices.get(name, ()), device="cpu")
+                supplied = indices.get(name, ())
+                index = (supplied if torch.is_tensor(supplied) and supplied.device == p.device
+                         else torch.as_tensor(supplied, device="cpu"))
                 if index.ndim != 1 or (index.numel() and index.dtype not in
                                        (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8)):
                     raise ValueError(f"{name}: expected one-dimensional integer indices.")
-                index = index.to(torch.long)
                 if index.numel():
-                    if int(index.min()) < 0 or int(index.max()) >= p.numel():
+                    check = index.to(torch.int64) if index.dtype not in (torch.int32, torch.int64) else index
+                    if int(check.min()) < 0 or int(check.max()) >= p.numel():
                         raise ValueError(f"{name}: out-of-bounds coordinate index.")
-                    ascending = bool((index[1:] > index[:-1]).all())
-                    if not ascending and torch.unique(index).numel() != index.numel():
+                    ascending = bool((check[1:] > check[:-1]).all())
+                    if not ascending and torch.unique(check).numel() != check.numel():
                         raise ValueError(f"{name}: repeated coordinate index.")
+                    index = check.to(index_dtype)
+                else:
+                    index = index.to(index_dtype)
             else:
                 index = None
             selection[name] = index
@@ -86,7 +92,9 @@ class MaskedAdamW(torch.optim.Optimizer):
         return {name: p for name, p in self.parameter_of.items()
                 if self.selection[name] is None or self.selection[name].numel()}
 
-    def _candidates(self, gradients, *, include_inactive=False):
+    def _candidates(self, gradients, *, include_inactive=False, recycle_gradients=False):
+        if recycle_gradients and type(gradients) is not dict:
+            raise TypeError("Recycling requires an owned dictionary of selected gradients.")
         for group in self.param_groups:
             beta1, beta2 = group["betas"]
             for p in group["params"]:
@@ -98,7 +106,10 @@ class MaskedAdamW(torch.optim.Optimizer):
                     if index.device != p.device:
                         index = index.to(p.device)
                         self.selection[name] = index
-                grad = p.grad if gradients is None else gradients.get(name)
+                if recycle_gradients:
+                    grad = gradients.pop(name, None)
+                else:
+                    grad = p.grad if gradients is None else gradients.get(name)
                 if grad is None and not include_inactive:
                     continue
                 flat = p.detach().view(-1)
@@ -135,7 +146,10 @@ class MaskedAdamW(torch.optim.Optimizer):
                     variance = torch.maximum(second, state.get("max_exp_avg_sq", second))
                     updated["max_exp_avg_sq"] = variance
                 denominator = variance.div(1 - beta2 ** step).sqrt_().add_(group["eps"])
-                direction = first.div(1 - beta1 ** step).div_(denominator)
+                if recycle_gradients and grad is not None:
+                    direction = torch.div(first, 1 - beta1 ** step, out=grad).div_(denominator)
+                else:
+                    direction = first.div(1 - beta1 ** step).div_(denominator)
                 direction.add_(center, alpha=group["weight_decay"]).mul_(-group["lr"])
                 yield _Candidate(name, p, index, before, center, direction, updated)
 
@@ -144,26 +158,53 @@ class MaskedAdamW(torch.optim.Optimizer):
         if candidate.indices is None:
             flat.copy_(values)
         else:
-            flat.index_copy_(0, candidate.indices, values)
+            scatter_flat_(flat, candidate.indices, values)
         if master.dtype != values.dtype:
             candidate.state["master_weight"] = master
         self.state[candidate.parameter] = candidate.state
 
+    def _apply_validated(self, pending, counts):
+        if not pending:
+            return
+        if len(pending) == 1:
+            invalid = bool(pending[0][3])
+        else:
+            invalid = _sum_scalars(flag.to(torch.int64) for _, _, _, flag in pending)
+        for candidate, values, master, flag in pending:
+            if invalid and (len(pending) == 1 or bool(flag)):
+                raise FloatingPointError(f"{candidate.name}: nonfinite AdamW update.")
+            counts.append(torch.count_nonzero(values != candidate.before))
+            self._apply(candidate, values, master)
+
     @torch.no_grad()
-    def step(self, closure=None, *, selected_gradients=None):
+    def step(self, closure=None, *, selected_gradients=None, recycle_gradients=False):
+        """Update weights. With recycling, relinquish the mapping and its tensor storage."""
         loss = None
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
         selected, counts = 0, []
-        for c in self._candidates(selected_gradients):
+        pending, pending_coordinates = [], 0
+        batch_coordinates = 0
+        if selected_gradients is not None:
+            parameters = self.parameter_of.values()
+            storages = {(p.device, p.untyped_storage().data_ptr()) for p in parameters}
+            if len(storages) == len(parameters):
+                batch_coordinates = 1 << 20
+        for c in self._candidates(selected_gradients, recycle_gradients=recycle_gradients):
             master = c.delta.add_(c.center)
             values = master.to(c.before.dtype)
-            if not bool(torch.isfinite(values).all()) or not bool(torch.isfinite(c.state["exp_avg_sq"]).all()):
-                raise FloatingPointError(f"{c.name}: nonfinite AdamW update.")
+            invalid = ~(torch.isfinite(values).all() & torch.isfinite(c.state["exp_avg_sq"]).all())
+            if pending and (pending_coordinates + values.numel() > batch_coordinates or not values.is_cuda):
+                self._apply_validated(pending, counts)
+                pending, pending_coordinates = [], 0
             selected += values.numel()
-            counts.append(torch.count_nonzero(values != c.before))
-            self._apply(c, values, master)
+            pending.append((c, values, master, invalid))
+            pending_coordinates += values.numel()
+            if not values.is_cuda or pending_coordinates >= batch_coordinates:
+                self._apply_validated(pending, counts)
+                pending, pending_coordinates = [], 0
+        self._apply_validated(pending, counts)
         self.last_diagnostics = dict(selected_coordinates=selected, changed_coordinates=int(_sum_scalars(counts)))
         return loss
 

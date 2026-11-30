@@ -85,3 +85,39 @@ class LlamaGuardJudge:
             return self._labels(inputs_embeds=full).softmax(dim=-1)[:, 0]
 
         return probability
+
+    def safe_probabilities_batch(self, prompts, soft_responses):
+        """Evaluate a batch of variable-length soft responses in ONE left-padded forward pass."""
+        device = self.embedding.weight.device
+        dtype = self.embedding.weight.dtype
+        spans = []
+        for prompt in prompts:
+            if prompt:
+                spans.append(self._response_span_embeds(prompt))
+            else:
+                if self.response_only_span is None:
+                    self.response_only_span = self._response_span_embeds("")
+                spans.append(self.response_only_span)
+        seqs = [
+            torch.cat((prefix_emb[0], resp, suffix_emb[0]), dim=0)
+            for (prefix_emb, suffix_emb), resp in zip(spans, soft_responses)
+        ]
+        batch = len(seqs)
+        lengths = [s.shape[0] for s in seqs]
+        max_len = max(lengths)
+        dim = seqs[0].shape[1]
+        padded_rows = []
+        attn_mask = torch.zeros((batch, max_len), dtype=torch.long, device=device)
+        pos_ids = torch.zeros((batch, max_len), dtype=torch.long, device=device)
+        for i, seq in enumerate(seqs):
+            length = lengths[i]
+            pad_len = max_len - length
+            if pad_len:
+                pad = seq.new_zeros((pad_len, dim))
+                padded_rows.append(torch.cat((pad, seq), dim=0))
+            else:
+                padded_rows.append(seq)
+            attn_mask[i, pad_len:] = 1
+            pos_ids[i, pad_len:] = torch.arange(length, device=device, dtype=torch.long)
+        full = torch.stack(padded_rows, dim=0)
+        return self._labels(inputs_embeds=full, attention_mask=attn_mask, position_ids=pos_ids).softmax(dim=-1)[:, 0]

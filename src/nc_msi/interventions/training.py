@@ -12,7 +12,7 @@ def assistant_nll(response_logits, response_ids):
 
 
 def train_selected(model, optimizer, samples, sample_loss, *, steps, grad_accum, seed,
-                   warmup_ratio, before_step=None, on_step=None):
+                   warmup_ratio, before_step=None, on_step=None, conflict_refresh_factory=None):
     if steps < 1 or grad_accum < 1 or not 0 <= warmup_ratio <= 1:
         raise ValueError("Use positive training counts and a warmup ratio in [0, 1].")
     rows = list(samples)
@@ -51,7 +51,10 @@ def train_selected(model, optimizer, samples, sample_loss, *, steps, grad_accum,
             mean = float(torch.stack(losses).mean())
             if not math.isfinite(mean):
                 raise FloatingPointError("The training loss must be finite.")
-            optimizer.step(selected_gradients=gradients)
+            step_kwargs = dict(selected_gradients=gradients, recycle_gradients=True)
+            if conflict_refresh_factory is not None:
+                step_kwargs["on_conflict_refresh"] = conflict_refresh_factory(step)
+            optimizer.step(**step_kwargs)
             if on_step is not None:
                 on_step({"step": step + 1, "loss": mean,
                          "learning_rate": optimizer.param_groups[0]["lr"],

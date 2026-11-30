@@ -1,8 +1,35 @@
+from functools import wraps
 import inspect
 
 import torch
+from torch.utils.checkpoint import checkpoint
 
 from ..interventions.training import assistant_nll
+from .common import PreparedSupervision
+
+
+def _checkpoint_vision_layer(layer, enabled):
+    forward = layer.forward
+    layer.gradient_checkpointing = enabled
+
+    @wraps(forward)
+    def run(*args, **kwargs):
+        if layer.gradient_checkpointing and torch.is_grad_enabled():
+            return checkpoint(forward, *args, use_reentrant=False, **kwargs)
+        return forward(*args, **kwargs)
+
+    layer.forward = run
+
+
+def _use_non_reentrant_vision_checkpointing(encoder):
+    for layer in encoder.layers:
+        _checkpoint_vision_layer(layer, encoder.gradient_checkpointing)
+
+    def disable_legacy_checkpoint(module, _args):
+        module.gradient_checkpointing = False
+
+    encoder.gradient_checkpointing = False
+    encoder.register_forward_pre_hook(disable_legacy_checkpoint)
 
 
 class InternVL35Target:
@@ -16,6 +43,7 @@ class InternVL35Target:
 
     def __init__(self, model, tokenizer):
         self.model = model
+        _use_non_reentrant_vision_checkpointing(model.vision_model.encoder)
         self.processor = self.tokenizer = tokenizer
         self.decoder = model.language_model
         self.output_vocab_size = model.get_output_embeddings().weight.shape[0]
@@ -110,7 +138,10 @@ class InternVL35Target:
         indices = prepared["image_positions"].to(inputs.device)
         if features.shape[0] != indices.numel():
             raise ValueError("InternVL3.5 image features do not match the input placeholders.")
-        inputs[0].index_copy_(0, indices, features)
+        if inputs.requires_grad and inputs.is_leaf:
+            inputs = inputs.index_copy(1, indices, features.unsqueeze(0))
+        else:
+            inputs[0].index_copy_(0, indices, features)
         return inputs, attention_mask
 
     @property
@@ -165,7 +196,7 @@ class InternVL35Target:
     def decode(self, ids):
         return self.tokenizer.decode(ids[0].tolist(), skip_special_tokens=True).strip()
 
-    def sample_loss(self, row):
+    def prepare_supervision(self, row):
         prepared = self.prepare(row)
         prompt = prepared["input_ids"]
         end = prompt.shape[1]
@@ -182,4 +213,10 @@ class InternVL35Target:
                 break
         else:
             raise ValueError("The InternVL3.5 assistant completion is missing its end token.")
-        return assistant_nll(self.response_logits(prepared, response), response)
+        return PreparedSupervision(prepared, response)
+
+    def supervised_loss(self, sample):
+        return assistant_nll(self.response_logits(sample.inputs, sample.response_ids), sample.response_ids)
+
+    def sample_loss(self, row):
+        return self.supervised_loss(self.prepare_supervision(row))

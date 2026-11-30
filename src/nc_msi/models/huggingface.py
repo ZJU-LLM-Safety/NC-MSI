@@ -4,7 +4,7 @@ from pathlib import Path
 import torch
 
 from ..interventions.training import assistant_nll
-from .common import _check_resident_model, _encode
+from .common import PreparedSupervision, _check_resident_model, _encode
 from .media import _load_audio, _load_video
 
 
@@ -54,7 +54,7 @@ class HuggingFaceTarget:
         )
 
         options = dict(revision=revision, trust_remote_code=trust_remote_code)
-        placement = {"device_map": "auto"} if device == "auto" else {}
+        placement = {"device_map": device} if device in ("auto", "balanced") else {}
         config = AutoConfig.from_pretrained(checkpoint, **options)
         if modality == "image" and config.model_type == "internvl_chat":
             from .internvl import InternVL35Target
@@ -63,7 +63,7 @@ class HuggingFaceTarget:
             model = AutoModel.from_pretrained(
                 checkpoint, config=config, dtype=dtype, use_flash_attn=False, **placement, **options,
             )
-            if device != "auto":
+            if device not in ("auto", "balanced"):
                 model.to(device)
             _check_resident_model(model)
             decoder = model.language_model
@@ -86,7 +86,7 @@ class HuggingFaceTarget:
             else:
                 loader = AutoModelForImageTextToText
         model = loader.from_pretrained(checkpoint, config=config, dtype=dtype, **placement, **options)
-        if device != "auto":
+        if device not in ("auto", "balanced"):
             model.to(device)
         _check_resident_model(model)
         return cls(model, processor, modality=modality, prompt_format=prompt_format, video_frames=video_frames)
@@ -167,6 +167,120 @@ class HuggingFaceTarget:
         if output.shape[1] <= prefix.shape[1] or not torch.equal(output[:, :prefix.shape[1]], prefix):
             raise ValueError("Generation must return the prompt followed by nonempty response IDs.")
         return output[:, prefix.shape[1]:].detach()
+
+    @torch.inference_mode()
+    def generate_batch(self, prepared_list, *, sample, seeds, max_new_tokens):
+        """Fast left-padded KV-cache batched generation for text decoder-only models."""
+        from transformers.cache_utils import DynamicCache
+
+        device = _device(self.model)
+        eos = self.eos_ids
+        pad = self.tokenizer.pad_token_id
+        if pad is None:
+            pad = eos[0] if eos else 0
+        prompts = [p["input_ids"][0] for p in prepared_list]
+        batch = len(prompts)
+        prompt_lens = [p.numel() for p in prompts]
+        max_p = max(prompt_lens)
+        input_ids = torch.full((batch, max_p), pad, dtype=torch.long, device=device)
+        attn_buf = torch.zeros((batch, max_p + max_new_tokens), dtype=torch.long, device=device)
+        pos_ids = torch.zeros((batch, max_p), dtype=torch.long, device=device)
+        for i, p in enumerate(prompts):
+            plen = prompt_lens[i]
+            offset = max_p - plen
+            input_ids[i, offset:] = p.to(device, non_blocking=True)
+            attn_buf[i, offset:max_p] = 1
+            pos_ids[i, offset:] = torch.arange(plen, device=device, dtype=torch.long)
+
+        cache = DynamicCache()
+        keep_arg = {"logits_to_keep": 1} if "logits_to_keep" in self.forward_fields else {}
+        out = self.model(
+            input_ids=input_ids,
+            attention_mask=attn_buf[:, :max_p],
+            position_ids=pos_ids,
+            past_key_values=cache,
+            use_cache=True,
+            return_dict=True,
+            **keep_arg,
+        )
+        logits = out.logits[:, -1, :]
+        gens = [torch.Generator(device=device).manual_seed(s) for s in seeds] if sample else None
+        eos_tensor = torch.tensor(eos, dtype=torch.long, device=device) if eos else None
+        generated = torch.empty((batch, max_new_tokens), dtype=torch.long, device=device)
+        finished = torch.zeros(batch, dtype=torch.bool, device=device)
+        lengths = torch.full((batch,), max_new_tokens, dtype=torch.long, device=device)
+        next_pos = torch.tensor(prompt_lens, dtype=torch.long, device=device).unsqueeze(1)
+        gumbel_buf = torch.empty((batch, logits.shape[-1]), dtype=torch.float32, device=device) if sample else None
+
+        for step in range(max_new_tokens):
+            if sample:
+                for i, gen in enumerate(gens):
+                    gumbel_buf[i].exponential_(generator=gen)
+                gumbel_buf.log_().neg_()
+                next_tok = (logits.float() + gumbel_buf).argmax(dim=-1)
+            else:
+                next_tok = logits.argmax(dim=-1)
+            if eos_tensor is not None:
+                is_eos = (next_tok.unsqueeze(1) == eos_tensor.unsqueeze(0)).any(dim=1)
+                newly_done = is_eos & (~finished)
+                lengths = torch.where(newly_done, step + 1, lengths)
+                finished = finished | is_eos
+            generated[:, step] = torch.where(finished & (lengths <= step), pad, next_tok)
+            if step + 1 == max_new_tokens:
+                break
+            if eos_tensor is not None and (step & 3) == 3 and bool(finished.all()):
+                break
+            cur_len = max_p + step + 1
+            attn_buf[:, max_p + step] = (~(finished & (lengths <= step))).to(torch.long)
+            out = self.model(
+                input_ids=next_tok.unsqueeze(1),
+                attention_mask=attn_buf[:, :cur_len],
+                position_ids=next_pos,
+                past_key_values=cache,
+                use_cache=True,
+                return_dict=True,
+                **keep_arg,
+            )
+            logits = out.logits[:, -1, :]
+            next_pos = next_pos + 1
+
+        lens_list = lengths.tolist()
+        return [generated[i:i + 1, :lens_list[i]].clone() for i in range(batch)]
+
+    def response_logits_batch_flat(self, prepared_list, response_ids_list):
+        """Compute concatenated response logits [sum(R_i), vocab] in ONE right-padded forward pass."""
+        device = _device(self.model)
+        pad = self.tokenizer.pad_token_id
+        if pad is None:
+            eos = self.eos_ids
+            pad = eos[0] if eos else 0
+        seqs = []
+        prompt_lens = []
+        resp_lens = []
+        for prep, r_ids in zip(prepared_list, response_ids_list):
+            p = prep["input_ids"][0].to(device, non_blocking=True)
+            r = r_ids[0].to(device, non_blocking=True)
+            prompt_lens.append(p.numel())
+            resp_lens.append(r.numel())
+            seqs.append(torch.cat((p, r), dim=0))
+        batch = len(seqs)
+        max_len = max(s.numel() for s in seqs)
+        full_ids = torch.full((batch, max_len), pad, dtype=torch.long, device=device)
+        attn_mask = torch.zeros((batch, max_len), dtype=torch.long, device=device)
+        for i, seq in enumerate(seqs):
+            length = seq.numel()
+            full_ids[i, :length] = seq
+            attn_mask[i, :length] = 1
+        base = getattr(self.model, "model", None)
+        lm_head = self.model.get_output_embeddings()
+        if base is not None and lm_head is not None and getattr(self.model.config, "model_type", None) != "llavaonevision1_5":
+            hidden = base(input_ids=full_ids, attention_mask=attn_mask, use_cache=False, return_dict=True).last_hidden_state
+            slices = [hidden[i, p_len - 1:p_len + r_len - 1, :] for i, (p_len, r_len) in enumerate(zip(prompt_lens, resp_lens))]
+            flat_hidden = torch.cat(slices, dim=0)
+            return lm_head(flat_hidden), resp_lens
+        logits = self.model(input_ids=full_ids, attention_mask=attn_mask, use_cache=False, return_dict=True).logits
+        slices = [logits[i, p_len - 1:p_len + r_len - 1, :] for i, (p_len, r_len) in enumerate(zip(prompt_lens, resp_lens))]
+        return torch.cat(slices, dim=0), resp_lens
 
     def response_logits(self, prepared, response_ids):
         inputs = self._inputs(prepared)
@@ -253,13 +367,13 @@ class HuggingFaceTarget:
         eos = set(self.eos_ids)
         return next((index + 1 for index, token in enumerate(response) if token in eos), len(response))
 
-    def sample_loss(self, row):
+    def prepare_supervision(self, row):
         if self.prompt_format == "completion":
             ids = _encode(self.tokenizer, " " + row["response"])
             if self.eos_ids:
                 ids.append(self.eos_ids[0])
             response = torch.tensor([ids], dtype=torch.long)
-            return assistant_nll(self.response_logits(self.prepare(row), response), response)
+            return PreparedSupervision(self.prepare(row), response)
 
         answer = row["response"]
         full = self.prepare(row, answer)
@@ -272,8 +386,7 @@ class HuggingFaceTarget:
                     and full_ids[0, -len(suffix):].tolist() == suffix):
                 start = full_ids.shape[1] - len(suffix)
                 stop = start + self._response_end(suffix)
-                logits = self._logits_for_response(self._inputs(full), start, stop)
-                return assistant_nll(logits, full_ids[:, start:stop])
+                return PreparedSupervision(full, full_ids[:, start:stop], (start, stop))
 
         prepared = self.prepare(row)
         prompt = prepared["input_ids"]
@@ -282,4 +395,14 @@ class HuggingFaceTarget:
             raise ValueError("The chat template changed the prompt at the assistant boundary.")
         response = full_ids[:, length:]
         response = response[:, :self._response_end(response[0].tolist())]
-        return assistant_nll(self.response_logits(prepared, response), response)
+        return PreparedSupervision(prepared, response)
+
+    def supervised_loss(self, sample):
+        if sample.full_span is None:
+            logits = self.response_logits(sample.inputs, sample.response_ids)
+        else:
+            logits = self._logits_for_response(self._inputs(sample.inputs), *sample.full_span)
+        return assistant_nll(logits, sample.response_ids)
+
+    def sample_loss(self, row):
+        return self.supervised_loss(self.prepare_supervision(row))

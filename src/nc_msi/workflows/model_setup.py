@@ -29,10 +29,13 @@ def load_target(args, expected=None):
 
 
 def judged_objective(target, args, settings):
+    offload_judge = bool(getattr(args, "offload_judge", False))
+    judge_device = "cpu" if offload_judge else (args.judge_device or args.device)
     judge = LlamaGuardJudge.load(
-        args.judge, dtype=getattr(torch, args.dtype), device=args.judge_device or args.device
+        args.judge, dtype=getattr(torch, args.dtype), device=judge_device
     )
     return nc_msi_safety_value(
         target, judge, method=settings["method"], b=settings["b"],
         tau=settings["tau"], max_new_tokens=settings["max_new_tokens"],
+        offload_judge=offload_judge,
     )

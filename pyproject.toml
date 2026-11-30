@@ -12,6 +12,7 @@ dependencies = ["torch>=2.6", "tomli>=2; python_version < '3.11'"]
 
 [project.optional-dependencies]
 hf = ["transformers>=4.57,<5", "accelerate>=1.0", "pillow", "soundfile", "scipy", "torchvision", "av", "timm", "einops"]
+benchmarks = ["numpy>=1.26", "peft>=0.18,<0.19", "nvidia-ml-py>=12"]
 
 [project.scripts]
 nc-msi = "nc_msi.cli:main"

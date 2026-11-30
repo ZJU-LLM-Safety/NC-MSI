@@ -1,5 +1,8 @@
 import argparse
+import os
 from pathlib import Path
+
+import torch
 
 from .runtime.configuration import parse_experiment_arguments
 from .workflows.identify import identify
@@ -46,7 +49,17 @@ def main(argv=None):
     identify_parser.add_argument("--prepare", choices=("both", "set", "spa"), default="both")
     identify_parser.add_argument("--set-ratio", type=float, default=0.01)
     identify_parser.add_argument("--spa-ratio", type=float, default=0.10)
+    identify_parser.add_argument("--profile-cost", action="store_true",
+                                 help="Report elapsed time and PyTorch CUDA peaks by attribution phase.")
+    identify_parser.add_argument("--profile-only", action="store_true",
+                                 help="Profile scoring and ranking without writing another bank.")
     identify_parser.add_argument("--save-scores", action="store_true", help="Include dense NC-MSI scores in the bank")
+    identify_parser.add_argument("--save-signed-gradient", action="store_true",
+                                 help="Include the dense signed attribution gradient in the bank.")
+    identify_parser.add_argument("--attribution-accumulation", choices=("cpu", "auto", "device"), default="cpu",
+                                 help="Choose where to accumulate gradients. Auto retries on CPU after device OOM.")
+    identify_parser.add_argument("--offload-judge", action="store_true",
+                                 help="Offload judge to pinned CPU RAM and swap with target during JD scoring.")
     identify_parser.set_defaults(run=identify)
 
     for command, label, steps, grad_accum in (
@@ -65,10 +78,30 @@ def main(argv=None):
         train_parser.add_argument("--log-every", type=_positive_int, default=25)
         train_parser.set_defaults(run=train)
         if command == "spa":
-            train_parser.add_argument("--attribution-data", type=Path, required=True, help="The JSONL used for identification")
+            train_parser.add_argument("--safety-objective", choices=("jd", "small-ce"), default="jd",
+                                      help="Choose JD or freshly differentiated small-batch safety CE")
+            train_parser.add_argument("--attribution-data", type=Path, help="The identification JSONL required for JD")
+            train_parser.add_argument("--online-jd-budget", nargs=3, type=_positive_int, metavar=("K", "N", "B"),
+                                      help="Use these online JD budgets per update (K ≥ 2; within offline bank budgets)")
+            train_parser.add_argument("--safety-data", type=Path,
+                                      help="Supervised safety JSONL required for small-ce")
+            train_parser.add_argument("--safety-batch-size", type=_positive_int, default=4,
+                                      help="Number of samples per small-ce safety update (pool of 100)")
             train_parser.add_argument("--judge", help="Override the judge checkpoint recorded in the bank")
             train_parser.add_argument("--judge-device")
+            train_parser.add_argument("--safety-refresh-interval", type=int, default=1,
+                                      help="Refresh every M optimizer steps; 0 refreshes only at initialization")
+            train_parser.add_argument("--safety-ema-decay", type=float, default=0.0,
+                                      help="EMA decay alpha in [0, 1) to smooth online safety gradients")
+            train_parser.add_argument("--adaptive-refresh-max-age", type=int, default=0,
+                                      help="If >= 1, enable conflict-triggered adaptive refresh with max staleness M_max")
+            train_parser.add_argument("--bounded-rounding-repair", action="store_true",
+                                      help="Accept a small, FP64-certified positive rounding residual early")
+            train_parser.add_argument("--safety-grad-accumulation", choices=("auto", "device", "cpu"), default="auto",
+                                      help="Accumulate JD safety gradients on the device, with CPU fallback in auto mode")
     args = parse_experiment_arguments(parser, argv)
+    if "OMP_NUM_THREADS" not in os.environ and hasattr(os, "sched_getaffinity"):
+        torch.set_num_threads(min(8, len(os.sched_getaffinity(0))))
     args.run(args)
 
 

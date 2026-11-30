@@ -1,3 +1,21 @@
+from dataclasses import dataclass
+
+import torch
+
+
+@dataclass(frozen=True)
+class PreparedSupervision:
+    inputs: dict
+    response_ids: torch.Tensor
+    full_span: tuple[int, int] | None = None
+
+    @property
+    def token_count(self):
+        if self.full_span is not None:
+            return self.full_span[1]
+        return self.inputs["input_ids"].numel() + self.response_ids.numel()
+
+
 def _encode(tokenizer, text):
     return tokenizer.encode(text, add_special_tokens=False)
 
