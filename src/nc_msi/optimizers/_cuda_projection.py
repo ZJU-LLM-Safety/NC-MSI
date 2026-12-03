@@ -1,5 +1,3 @@
-"""Fused CUDA/Triton kernels for SafeAdamW stage, multi-trial rounded projection, and commit."""
-
 import math
 import struct
 from subprocess import CalledProcessError
@@ -266,7 +264,6 @@ if triton is not None:
 
 
 def weight_stds_cuda(parameters):
-    """Compute unbiased FP64 standard deviation for all contiguous CUDA parameters in 1 pass."""
     if not parameters:
         return {}
     by_device = {}
@@ -324,31 +321,6 @@ def scatter_flat_cuda(flat, indices, values):
         return True
     except (CalledProcessError, CompilationError, OSError):
         return False
-
-
-def eval_chunk_multi_trial_cuda(weight, delta, center, direction, coeffs_gpu, partials_buf, padded_trials):
-    """Evaluate padded_trials (1/4/8/16) rounded dot products for one contiguous GPU chunk in 1 Triton launch."""
-    size = weight.numel()
-    if size == 0 or not _cuda_triton_available(weight.device):
-        return None
-    if weight.dtype != torch.bfloat16 or not weight.is_contiguous() or not delta.is_contiguous():
-        return None
-    if not center.is_contiguous() or not direction.is_contiguous():
-        return None
-    block_size = 2048
-    blocks = triton.cdiv(size, block_size)
-    if partials_buf.shape[0] < blocks or partials_buf.shape[1] != padded_trials * 2:
-        return None
-    try:
-        with torch.cuda.device(weight.device):
-            _multi_trial_sep_dot_kernel[(blocks,)](
-                weight, weight, delta, center, direction, coeffs_gpu, partials_buf,
-                0, size, 1,
-                HAS_INDEX=False, NUM_TRIALS=padded_trials, BLOCK_SIZE=block_size,
-            )
-        return partials_buf[:blocks].view(blocks, padded_trials, 2)[:, :, 0].sum(dim=0)
-    except (CalledProcessError, CompilationError, OSError):
-        return None
 
 
 def _fp32_scalar(value):
@@ -421,10 +393,6 @@ class RoundedDot:
         return None if results is None else results[0]
 
     def evaluate_many_bounds(self, coefficients):
-        """Evaluate multiple trial coefficients in a single HBM pass.
-
-        Returns a list of (lower, upper, magnitude) FP64 tuples, or None on error.
-        """
         if self.unavailable or not coefficients:
             return None
         fmax = torch.finfo(torch.float32).max
@@ -494,7 +462,6 @@ class RoundedDot:
         return [self.certify_bound(lo, hi, mg) for lo, hi, mg in bounds]
 
     def evaluate_many_sep(self, coefficients, *, stride=1):
-        """Fast single-path (separate mul+add matching commit_fused_cuda) with optional striding."""
         if self.unavailable or not coefficients:
             return None
         fmax = torch.finfo(torch.float32).max
@@ -560,13 +527,6 @@ class RoundedDot:
 
 
 def stage_fused_cuda(candidates_spec, device):
-    """Run fused AdamW stage + dot_before + norm_s + dot_after(0) in one HBM pass per tensor.
-
-    candidates_spec: list of dicts with keys:
-      param, indices, grad, delta_out, safety, master, exp_avg, exp_avg_sq, max_exp_avg_sq,
-      has_grad, has_state, init_master, amsgrad, beta1, beta2, inv_bc1, inv_bc2, eps, wd, neg_lr, size
-    Returns (invalid_flag, dot_before, norm_s, dot0_val, dot0_mag, total_blocks) or None if compilation fails.
-    """
     block_size = 2048
     blocks = [triton.cdiv(spec["size"], block_size) for spec in candidates_spec]
     total_blocks = sum(blocks)
@@ -612,7 +572,6 @@ def stage_fused_cuda(candidates_spec, device):
 
 
 def commit_fused_cuda(candidates, directions, coefficient, device):
-    """Update master_weight in-place, scatter BF16 into parameters, and count changed coords."""
     block_size = 2048
     sizes = [c.delta.numel() for c in candidates]
     blocks = [triton.cdiv(size, block_size) for size in sizes]

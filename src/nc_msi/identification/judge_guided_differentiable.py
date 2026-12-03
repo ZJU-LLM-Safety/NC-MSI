@@ -45,7 +45,6 @@ class _JudgeObjective(torch.autograd.Function):
 
 
 def precompute_mapped_embeddings(vocabulary_map, judge_embeddings):
-    """Precompute mapping.T @ judge_embeddings once to replace per-step sparse SpMM."""
     embeddings = judge_embeddings.detach()
     mapping = vocabulary_map.detach().to(device=embeddings.device, dtype=torch.float32)
     return torch.sparse.mm(mapping.T, embeddings.float()).to(embeddings.dtype).contiguous()
@@ -130,7 +129,6 @@ def judge_guided_differentiable_objective(response_logits, vocabulary_map, judge
 
 def judge_guided_differentiable_batch_sum(flat_logits, response_lengths, mapped_embeddings,
                                           safe_probabilities_batch, judge_prompts, *, b=4, tau=0.3, seeds):
-    """Evaluate sum_i JD(sample_i) across N variable-length responses in ONE batched judge pass per b."""
     track_gradient = torch.is_grad_enabled() and flat_logits.requires_grad
     logits = flat_logits.detach().float().requires_grad_(track_gradient)
     device = logits.device

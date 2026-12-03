@@ -2,13 +2,13 @@ import random
 
 import torch
 
+from ..optimizers.bf16_safe_adamw import Bf16SafeAdamW
 from ..optimizers.safe_adamw import SafeAdamW
 from ..runtime.gradients import accumulation_dtype, collect_gradients
 from .training import train_selected
 
 
 def ce_safety_gradient(parameters, indices, rows, sample_loss, *, batch_size, seed, step):
-    """Differentiate the negative mean CE of a fresh, deterministic safety batch."""
     if not 1 <= batch_size <= len(rows):
         raise ValueError("The safety batch size must be between 1 and the safety pool size.")
     batch = random.Random(seed + step).sample(rows, batch_size)
@@ -54,31 +54,43 @@ def _blend_safety_gradients(existing, fresh, ema_decay):
 def safety_preserving_adaptation(model, bottom_coordinates, samples, sample_loss, *,
                                  signed_safety_gradient=None, refresh_safety_gradient=None,
                                  selected_safety_gradient=False, bounded_rounding_repair=False,
-                                 steps=1000, grad_accum=4,
+                                 state_dtype="fp32", steps=1000, grad_accum=4,
                                  lr=2e-5, weight_decay=0.001, warmup_ratio=0.0, seed=42,
                                  safety_refresh_interval=1, safety_ema_decay=0.0,
-                                 adaptive_refresh_max_age=0, on_step=None):
+                                 adaptive_refresh_max_age=0, on_initial_refresh_done=None,
+                                 on_step=None):
     if not any(indices.numel() for indices in bottom_coordinates.values()):
         raise ValueError("SPA requires a nonempty bottom-ranked coordinate selection.")
     if (signed_safety_gradient is None) == (refresh_safety_gradient is None):
         raise ValueError("Supply either fixed signed gradients or a refresh callback.")
+    if state_dtype not in ("fp32", "bf16"):
+        raise ValueError("state_dtype must be 'fp32' or 'bf16'.")
     if type(safety_refresh_interval) is not int or safety_refresh_interval < 0:
         raise ValueError("Use a nonnegative safety-gradient refresh interval.")
     if not (0.0 <= safety_ema_decay < 1.0):
         raise ValueError("Use a safety EMA decay in [0, 1).")
     if type(adaptive_refresh_max_age) is not int or adaptive_refresh_max_age < 0:
         raise ValueError("Use a nonnegative adaptive refresh max age.")
-    if signed_safety_gradient is not None and (safety_refresh_interval != 1 or adaptive_refresh_max_age != 0):
+    if signed_safety_gradient is not None and (safety_refresh_interval not in (0, 1) or adaptive_refresh_max_age != 0):
         raise ValueError("A refresh interval or adaptive refresh requires a safety-gradient callback.")
-    optimizer = SafeAdamW(
-        model.named_parameters(), indices=bottom_coordinates, lr=lr, weight_decay=weight_decay,
-        signed_safety_gradient={} if signed_safety_gradient is None else signed_safety_gradient,
-        selected_safety_gradient=selected_safety_gradient,
-        bounded_rounding_repair=bounded_rounding_repair,
-        cache_selected_safety=(signed_safety_gradient is not None and selected_safety_gradient),
-    )
 
-    last_refresh = None
+    init_grad = {} if signed_safety_gradient is None else signed_safety_gradient
+    if state_dtype == "bf16":
+        optimizer = Bf16SafeAdamW(
+            model.named_parameters(), indices=bottom_coordinates, lr=lr, weight_decay=weight_decay,
+            signed_safety_gradient=init_grad,
+            selected_safety_gradient=selected_safety_gradient,
+        )
+    else:
+        optimizer = SafeAdamW(
+            model.named_parameters(), indices=bottom_coordinates, lr=lr, weight_decay=weight_decay,
+            signed_safety_gradient=init_grad,
+            selected_safety_gradient=selected_safety_gradient,
+            bounded_rounding_repair=bounded_rounding_repair,
+            cache_selected_safety=(signed_safety_gradient is not None and selected_safety_gradient),
+        )
+
+    last_refresh = 0 if signed_safety_gradient is not None else None
 
     def do_refresh(step):
         nonlocal last_refresh
@@ -97,6 +109,8 @@ def safety_preserving_adaptation(model, bottom_coordinates, samples, sample_loss
                 do_refresh(step)
         elif step == 0 or (safety_refresh_interval and step % safety_refresh_interval == 0):
             do_refresh(step)
+            if step == 0 and safety_refresh_interval == 0 and on_initial_refresh_done is not None:
+                on_initial_refresh_done()
 
     def conflict_refresh_factory(step):
         if adaptive_refresh_max_age <= 0 or refresh_safety_gradient is None:

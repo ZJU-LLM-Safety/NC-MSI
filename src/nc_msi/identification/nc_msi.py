@@ -101,7 +101,6 @@ class _PreparedGradientIndices:
 
 
 def prepare_gradient_indices(parameters, gradient_indices):
-    """Validate and place a fixed coordinate selection for reuse across refreshes."""
     indices = _index_parameters(parameters, gradient_indices)
     expected = {
         name: (parameters[name], parameters[name].shape,
@@ -185,7 +184,6 @@ def compute_nc_msi(model, samples, safety_value, *, parameters=None, k=4, gamma=
                    seed=42, retain_scores=True, gradient_indices=None, accumulate_on_device=False,
                    return_device_gradients=False, on_objective=None,
                    pristine_backup=None, gradient_collector=None, batch_size=4):
-    """Estimate NC-MSI and return CPU gradients unless on-device output is requested."""
     parameters = matrix_parameters(model) if parameters is None else dict(parameters)
     if not parameters or len({id(p) for p in parameters.values()}) != len(parameters):
         raise ValueError("Pass a nonempty candidate pool with unique parameter objects.")

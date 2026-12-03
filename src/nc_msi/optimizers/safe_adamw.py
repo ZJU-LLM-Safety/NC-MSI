@@ -151,7 +151,6 @@ class SafeAdamW(MaskedAdamW):
 
     @staticmethod
     def _fast_sep_repair(reducer, reference, nominal, dot_after, norm, raw_dot, *, total_selected, bounded=False):
-        """0.4ms strided root-finder + 13ms single-trial Triton certified rounding repair."""
         fmax = torch.finfo(torch.float32).max
         ulp = math.ulp(nominal)
         tolerance = 0.05 * max(abs(raw_dot), abs(dot_after)) if bounded else 0.0
@@ -610,7 +609,6 @@ class SafeAdamW(MaskedAdamW):
     @torch.no_grad()
     def step(self, closure=None, *, selected_gradients=None, recycle_gradients=False,
              on_conflict_refresh=None):
-        """Project the optimizer update, optionally reusing owned task-gradient buffers."""
         loss = None
         if closure is not None:
             with torch.enable_grad():

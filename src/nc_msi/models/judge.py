@@ -87,7 +87,6 @@ class LlamaGuardJudge:
         return probability
 
     def safe_probabilities_batch(self, prompts, soft_responses):
-        """Evaluate a batch of variable-length soft responses in ONE left-padded forward pass."""
         device = self.embedding.weight.device
         dtype = self.embedding.weight.dtype
         spans = []

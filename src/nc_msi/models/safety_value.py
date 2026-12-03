@@ -56,10 +56,6 @@ class _PreparedInputCache:
 
 
 def _swap_module_to_cpu_pinned(model, pinned_buffers, *, copy=True):
-    """Move all model parameters off GPU into preallocated pinned CPU buffers.
-
-    Set copy=False for frozen modules whose pinned CPU snapshot is already up to date.
-    """
     for name, param in model.named_parameters():
         buf = pinned_buffers.get(name)
         if buf is None or buf.shape != param.shape or buf.dtype != param.dtype:
@@ -77,7 +73,6 @@ def _swap_module_to_cpu_pinned(model, pinned_buffers, *, copy=True):
 
 
 def _swap_module_to_device(model, pinned_buffers, device):
-    """Restore model parameters from pinned CPU buffers back to CUDA."""
     for name, param in model.named_parameters():
         buf = pinned_buffers[name]
         param.data = buf.to(device, non_blocking=True)
@@ -99,13 +94,19 @@ def nc_msi_safety_value(target, judge, *, method, b=4, tau=0.3, max_new_tokens=1
     judge_pinned = {}
     target_pinned = {}
     target_device = target.model.get_input_embeddings().weight.device
+    use_batch_evaluate = (
+        method == "jd"
+        and isinstance(target, HuggingFaceTarget)
+        and target.modality == "text"
+        and hasattr(judge, "safe_probabilities_batch")
+    )
     if method == "jd":
         mapping = build_vocabulary_map(
             target.tokenizer, judge.tokenizer,
             target.output_vocab_size, judge.embedding.weight.shape[0],
         ).to(judge.embedding.weight.device)
         mapped_embeddings = precompute_mapped_embeddings(mapping, judge.embedding.weight)
-        if offload_judge and target_device.type == "cuda":
+        if offload_judge and use_batch_evaluate and target_device.type == "cuda":
             mapped_embeddings = mapped_embeddings.to("cpu", non_blocking=False).pin_memory()
             judge.response_only_span = None
             _swap_module_to_cpu_pinned(judge.model, judge_pinned)

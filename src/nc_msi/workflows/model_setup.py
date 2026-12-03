@@ -29,7 +29,11 @@ def load_target(args, expected=None):
 
 
 def judged_objective(target, args, settings):
-    offload_judge = bool(getattr(args, "offload_judge", False))
+    offload_judge = (
+        bool(getattr(args, "offload_judge", False))
+        and getattr(target, "modality", None) == "text"
+        and settings.get("method") == "jd"
+    )
     judge_device = "cpu" if offload_judge else (args.judge_device or args.device)
     judge = LlamaGuardJudge.load(
         args.judge, dtype=getattr(torch, args.dtype), device=judge_device

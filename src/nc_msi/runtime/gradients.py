@@ -14,14 +14,12 @@ def index_dtype_for(numel):
 
 
 def gather_flat(flat, indices):
-    """Gather elements from a 1D tensor using int32 or int64 indices without upcasting all indices."""
     if indices.dtype == torch.int64 or flat.is_cuda:
         return flat.index_select(0, indices)
     return flat.index_select(0, indices)
 
 
 def scatter_flat_(flat, indices, values):
-    """Scatter 1D values into a 1D tensor supporting int32 indices with bounded temp memory."""
     if indices.dtype == torch.int64:
         return flat.index_copy_(0, indices, values)
     if flat.is_cuda and flat.is_contiguous() and indices.is_contiguous() and values.is_contiguous():
@@ -35,7 +33,7 @@ def scatter_flat_(flat, indices, values):
 
 
 @contextmanager
-def collect_gradients(parameters, totals, *, indices=None, device=None):
+def collect_gradients(parameters, totals, *, indices=None, device=None, dtype=None):
     original_gradients = {name: parameter.grad for name, parameter in parameters.items()}
     selected = {
         name: index.to(parameter.device)
@@ -52,7 +50,7 @@ def collect_gradients(parameters, totals, *, indices=None, device=None):
         elif indices is not None:
             gradient = gradient.reshape(-1)
         target_device = device or parameter.device
-        target_dtype = accumulation_dtype(parameter)
+        target_dtype = dtype or accumulation_dtype(parameter)
         if str(target_device) == "cpu" and gradient.is_cuda:
             numel = gradient.numel()
             buf = pinned_staging.get(target_dtype)

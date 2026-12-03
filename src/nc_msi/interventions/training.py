@@ -8,7 +8,7 @@ from ..identification.policy_gradient import response_log_probability
 
 
 def assistant_nll(response_logits, response_ids):
-    return -response_log_probability(response_logits, response_ids).mean()
+    return -response_log_probability(response_logits, response_ids).mean() / response_ids.shape[1]
 
 
 def train_selected(model, optimizer, samples, sample_loss, *, steps, grad_accum, seed,
@@ -41,7 +41,8 @@ def train_selected(model, optimizer, samples, sample_loss, *, steps, grad_accum,
 
             gradients = {}
             losses = []
-            with collect_gradients(parameters, gradients, indices=optimizer.selection) as backward:
+            grad_dtype = getattr(optimizer, "state_dtype", None)
+            with collect_gradients(parameters, gradients, indices=optimizer.selection, dtype=grad_dtype) as backward:
                 for row in rows[step * grad_accum:(step + 1) * grad_accum]:
                     loss = sample_loss(row)
                     if loss.ndim:

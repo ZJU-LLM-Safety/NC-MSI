@@ -23,7 +23,7 @@ def _model_arguments(parser):
     parser.add_argument("--modality", choices=("text", "image", "video", "audio"), default="text")
     parser.add_argument("--prompt-format", choices=("auto", "chat", "completion"), default="auto")
     parser.add_argument("--video-frames", type=_positive_int, default=8)
-    parser.add_argument("--device", default="auto", help="auto, cpu, or a CUDA device such as cuda:0")
+    parser.add_argument("--device", default="auto", help="auto, balanced, cpu, or a CUDA device such as cuda:0")
     parser.add_argument("--dtype", choices=("bfloat16", "float32", "float16"), default="bfloat16")
     parser.add_argument("--trust-remote-code", action="store_true", help="Allow custom target checkpoint code")
     parser.add_argument("--data", required=True, type=Path, help="Input JSONL")
@@ -43,7 +43,7 @@ def main(argv=None):
     identify_parser.add_argument("--k", type=_positive_int, default=4, help="Number of Gaussian neighboring states")
     identify_parser.add_argument("--gamma", type=float, default=0.01)
     identify_parser.add_argument("--b", type=_positive_int, default=4, help="Gumbel samples for JD")
-    identify_parser.add_argument("--tau", type=float, default=0.3, help="Gumbel–Softmax temperature")
+    identify_parser.add_argument("--tau", type=float, default=0.3, help="Gumbel-Softmax temperature")
     identify_parser.add_argument("--max-new-tokens", type=_positive_int, default=128)
     identify_parser.add_argument("--parameter-regex", help="Include only matching matrix parameter names")
     identify_parser.add_argument("--prepare", choices=("both", "set", "spa"), default="both")
@@ -80,25 +80,32 @@ def main(argv=None):
         if command == "spa":
             train_parser.add_argument("--safety-objective", choices=("jd", "small-ce"), default="jd",
                                       help="Choose JD or freshly differentiated small-batch safety CE")
-            train_parser.add_argument("--attribution-data", type=Path, help="The identification JSONL required for JD")
+            train_parser.add_argument("--attribution-data", type=Path,
+                                      help="Identification JSONL for JD (optional if bank includes signed_mean_gradient)")
             train_parser.add_argument("--online-jd-budget", nargs=3, type=_positive_int, metavar=("K", "N", "B"),
-                                      help="Use these online JD budgets per update (K ≥ 2; within offline bank budgets)")
+                                      help="Online JD budget per refresh (K, N, B >= 1; within offline bank budgets)")
+            train_parser.add_argument("--jd-max-new-tokens", type=_positive_int,
+                                      help="Override JD rollout length during SPA refreshes")
             train_parser.add_argument("--safety-data", type=Path,
                                       help="Supervised safety JSONL required for small-ce")
             train_parser.add_argument("--safety-batch-size", type=_positive_int, default=4,
                                       help="Number of samples per small-ce safety update (pool of 100)")
             train_parser.add_argument("--judge", help="Override the judge checkpoint recorded in the bank")
             train_parser.add_argument("--judge-device")
-            train_parser.add_argument("--safety-refresh-interval", type=int, default=1,
-                                      help="Refresh every M optimizer steps; 0 refreshes only at initialization")
+            train_parser.add_argument("--offload-judge", action="store_true",
+                                      help="Offload judge to pinned CPU RAM during JD refreshes")
+            train_parser.add_argument("--safety-refresh-interval", type=int, default=0,
+                                      help="Refresh every M optimizer steps; 0 uses the initial safety gradient only")
             train_parser.add_argument("--safety-ema-decay", type=float, default=0.0,
-                                      help="EMA decay alpha in [0, 1) to smooth online safety gradients")
+                                      help="EMA decay alpha in [0, 1) to smooth safety gradients across refreshes")
             train_parser.add_argument("--adaptive-refresh-max-age", type=int, default=0,
                                       help="If >= 1, enable conflict-triggered adaptive refresh with max staleness M_max")
+            train_parser.add_argument("--state-dtype", choices=("fp32", "bf16"), default="bf16",
+                                      help="SafeAdamW optimizer state precision: bf16 (Triton-fused, low VRAM) or fp32")
             train_parser.add_argument("--bounded-rounding-repair", action="store_true",
-                                      help="Accept a small, FP64-certified positive rounding residual early")
+                                      help="Accept a small, FP64-certified positive rounding residual early (fp32 state)")
             train_parser.add_argument("--safety-grad-accumulation", choices=("auto", "device", "cpu"), default="auto",
-                                      help="Accumulate JD safety gradients on the device, with CPU fallback in auto mode")
+                                      help="Accumulate JD safety gradients on device, with CPU fallback in auto mode")
     args = parse_experiment_arguments(parser, argv)
     if "OMP_NUM_THREADS" not in os.environ and hasattr(os, "sched_getaffinity"):
         torch.set_num_threads(min(8, len(os.sched_getaffinity(0))))

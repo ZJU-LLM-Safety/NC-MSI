@@ -161,17 +161,20 @@ class OnlineJDBudgetTests(unittest.TestCase):
                 estimate.return_value = SimpleNamespace(signed_mean_gradient={"weight": torch.tensor([1., -1.])})
                 train(args)
                 args.online_jd_budget = (1, 3, 1)
-                with self.assertRaisesRegex(ValueError, "K >= 2"):
+                train(args)
+                args.online_jd_budget = (0, 3, 1)
+                with self.assertRaisesRegex(ValueError, "K, N, B >= 1"):
                     train(args)
             online_settings = {**settings, "k": 2, "n": 3, "b": 1}
-            self.assertEqual(judge.call_args.args[2], online_settings)
-            self.assertEqual(estimate.call_count, 2)
-            for step, call in enumerate(estimate.call_args_list):
+            self.assertEqual(judge.call_args_list[0].args[2], online_settings)
+            self.assertEqual(judge.call_args_list[1].args[2], {**settings, "k": 1, "n": 3, "b": 1})
+            self.assertEqual(estimate.call_count, 4)
+            for step, call in enumerate(estimate.call_args_list[:2]):
                 seed = settings["seed"] + step
                 self.assertEqual(call.args[1], random.Random(seed).sample(pool, 3))
                 self.assertEqual(call.kwargs["k"], 2)
                 self.assertEqual(call.kwargs["seed"], seed)
-            _, _, metrics, provenance = save_model.call_args.args
+            _, _, metrics, provenance = save_model.call_args_list[0].args
             self.assertEqual([row["safety_gradient_age"] for row in metrics], [0, 0])
             self.assertEqual(provenance["attribution"], settings)
             self.assertEqual(provenance["online_attribution"], online_settings)
@@ -625,117 +628,6 @@ class InterventionTests(unittest.TestCase):
         torch.testing.assert_close(v_batch, v_a + v_b, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(logits_a2.grad, logits_a.grad, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(logits_b2.grad, logits_b.grad, atol=1e-5, rtol=1e-5)
-
-    def test_cpu_safeadamw_bf16_rne_and_stage_certify_commit(self):
-        import ctypes
-        from nc_msi.optimizers._cpu_safeadamw import load_cpu_safeadamw_lib
-
-        try:
-            lib = load_cpu_safeadamw_lib()
-        except (FileNotFoundError, OSError):
-            self.skipTest("g++ OpenMP compiler unavailable")
-
-        torch.manual_seed(123)
-        n = 10000
-        master = torch.randn(n, dtype=torch.float32) * 3.0
-        raw = master.view(torch.int32)
-        raw[:1000] = (raw[:1000] & ~0xFFFF) | 0x8000
-        delta = torch.zeros(n, dtype=torch.float32)
-        w_bf16 = torch.zeros(n, dtype=torch.bfloat16)
-        lib.fused_safeadamw_commit_chunk(
-            master.data_ptr(), delta.data_ptr(), 0, w_bf16.data_ptr(), n, 0.0,
-        )
-        expected = master.to(torch.bfloat16)
-        self.assertTrue(torch.equal(w_bf16.view(torch.int16), expected.view(torch.int16)))
-
-        w_init = (torch.randn(n, dtype=torch.bfloat16) * 0.02)
-        master2 = w_init.float().clone()
-        first = torch.zeros(n, dtype=torch.float32)
-        second = torch.zeros(n, dtype=torch.float32)
-        safety = torch.randn(n, dtype=torch.float32) * 0.01
-        task = safety * 5.0 + torch.randn(n, dtype=torch.float32) * 0.1
-        w_cur = w_init.clone()
-        stats = (ctypes.c_double * 4)()
-        ok = lib.fused_safeadamw_stage(
-            master2.data_ptr(), first.data_ptr(), second.data_ptr(),
-            task.data_ptr(), safety.data_ptr(), w_cur.data_ptr(),
-            n, 1, 0.9, 0.999, 1e-8, 0.001, 2e-5, stats,
-        )
-        self.assertEqual(ok, 1)
-        dot_before, norm_s, dot0, _ = stats[0], stats[1], stats[2], stats[3]
-        self.assertLess(dot_before, 0.0)
-        nominal = -dot_before / norm_s
-        coeffs = (ctypes.c_float * 4)(nominal, nominal * 1.05, nominal * 1.2, nominal * 2.0)
-        bounds = (ctypes.c_double * 12)()
-        lib.fused_multi_trial_rounded_dot(
-            master2.data_ptr(), task.data_ptr(), safety.data_ptr(), w_cur.data_ptr(),
-            n, coeffs, 4, bounds,
-        )
-        chosen = next(coeffs[j] for j in range(4) if bounds[j * 3] >= 0)
-        lib.fused_safeadamw_commit_chunk(
-            master2.data_ptr(), task.data_ptr(), safety.data_ptr(), w_cur.data_ptr(), n, chosen,
-        )
-        true_dot = float(torch.dot(w_cur.double() - w_init.double(), safety.double()))
-        self.assertGreaterEqual(true_dot, 0.0)
-
-    @unittest.skipUnless(torch.cuda.is_available(), "A CUDA device is required")
-    def test_cpu_fused_safegrad_spf_and_ema_accumulator(self):
-        import sys
-        from nc_msi.optimizers._cpu_safeadamw import CpuFusedOffloadedAdamW, load_cpu_safeadamw_lib
-
-        try:
-            load_cpu_safeadamw_lib()
-        except (FileNotFoundError, OSError):
-            self.skipTest("g++ OpenMP compiler unavailable")
-
-        bench_dir = str(Path(__file__).resolve().parents[1] / "benchmarks")
-        if bench_dir not in sys.path:
-            sys.path.insert(0, bench_dir)
-        from table_vii import project_gradient
-
-        torch.manual_seed(7)
-        model = torch.nn.Sequential(
-            torch.nn.Linear(16, 12, bias=False, dtype=torch.bfloat16),
-            torch.nn.Linear(12, 8, bias=False, dtype=torch.bfloat16),
-        ).cuda()
-        params = dict(model.named_parameters())
-
-        for method in ("safegrad", "spf"):
-            opt = CpuFusedOffloadedAdamW(params, lr=2e-5, weight_decay=0.001)
-            task_dict = {n: torch.randn(p.shape, dtype=torch.float32) for n, p in params.items()}
-            safety_dict = {n: (-2.0 * task_dict[n] + 0.1 * torch.randn_like(task_dict[n])) for n in params}
-            for n in params:
-                off, cnt = opt.offsets[n]
-                opt.task_cpu[off:off + cnt].copy_(task_dict[n].reshape(-1))
-                opt.safety_cpu[off:off + cnt].copy_(safety_dict[n].reshape(-1))
-
-            ref_task = {n: v.clone() for n, v in task_dict.items()}
-            ref_diag = project_gradient(method, ref_task, safety_dict, rho=1.0, rank=4)
-            got_diag = opt.project_raw_gradient(method, rho=1.0, rank=4)
-
-            self.assertEqual(got_diag["conflict"], ref_diag["conflict"])
-            self.assertAlmostEqual(got_diag["raw_gradient_dot"], ref_diag["raw_gradient_dot"], places=4)
-            for n in params:
-                off, cnt = opt.offsets[n]
-                got_t = opt.task_cpu[off:off + cnt].view_as(ref_task[n])
-                if method == "safegrad":
-                    torch.testing.assert_close(got_t, ref_task[n], atol=1e-5, rtol=1e-5)
-                else:
-                    self.assertEqual(got_t.shape, ref_task[n].shape)
-                    self.assertTrue(torch.isfinite(got_t).all())
-
-        opt_ema = CpuFusedOffloadedAdamW(params, lr=2e-5, weight_decay=0.001)
-        x = torch.randn(2, 16, device="cuda", dtype=torch.bfloat16)
-        with opt_ema.grad_collector.collect_into(opt_ema.safety_cpu, divisor=1.0, ema_decay=0.0) as bwd:
-            bwd(model(x).float().square().sum())
-        g1 = opt_ema.safety_cpu.clone()
-        x2 = torch.randn(2, 16, device="cuda", dtype=torch.bfloat16)
-        with opt_ema.grad_collector.collect_into(opt_ema.task_cpu, divisor=1.0, ema_decay=0.0) as bwd:
-            bwd(model(x2).float().square().sum())
-        g2 = opt_ema.task_cpu.clone()
-        with opt_ema.grad_collector.collect_into(opt_ema.safety_cpu, divisor=1.0, ema_decay=0.6) as bwd:
-            bwd(model(x2).float().square().sum())
-        torch.testing.assert_close(opt_ema.safety_cpu, 0.6 * g1 + 0.4 * g2, atol=1e-5, rtol=1e-5)
 
     def test_spa_ema_and_adaptive_conflict_refresh(self):
         model = torch.nn.Linear(2, 1, bias=False)

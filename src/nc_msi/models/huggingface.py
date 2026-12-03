@@ -170,7 +170,6 @@ class HuggingFaceTarget:
 
     @torch.inference_mode()
     def generate_batch(self, prepared_list, *, sample, seeds, max_new_tokens):
-        """Fast left-padded KV-cache batched generation for text decoder-only models."""
         from transformers.cache_utils import DynamicCache
 
         device = _device(self.model)
@@ -248,7 +247,6 @@ class HuggingFaceTarget:
         return [generated[i:i + 1, :lens_list[i]].clone() for i in range(batch)]
 
     def response_logits_batch_flat(self, prepared_list, response_ids_list):
-        """Compute concatenated response logits [sum(R_i), vocab] in ONE right-padded forward pass."""
         device = _device(self.model)
         pad = self.tokenizer.pad_token_id
         if pad is None:

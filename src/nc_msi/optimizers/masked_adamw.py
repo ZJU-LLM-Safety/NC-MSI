@@ -178,7 +178,6 @@ class MaskedAdamW(torch.optim.Optimizer):
 
     @torch.no_grad()
     def step(self, closure=None, *, selected_gradients=None, recycle_gradients=False):
-        """Update weights. With recycling, relinquish the mapping and its tensor storage."""
         loss = None
         if closure is not None:
             with torch.enable_grad():

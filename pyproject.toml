@@ -4,15 +4,28 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nc-msi"
-version = "0.3.0"
-description = "Neighborhood-Consensus Multimodal Safety Index, SET, and SPA"
+version = "1.0.0"
+description = "Neighborhood-Consensus Multimodal Safety Index (NC-MSI), SET, SPA, and Triton-Fused SafeAdamW"
 readme = "README.md"
+license = {text = "MIT"}
 requires-python = ">=3.10"
-dependencies = ["torch>=2.6", "tomli>=2; python_version < '3.11'"]
+dependencies = [
+    "torch>=2.6",
+    "tomli>=2; python_version < '3.11'",
+]
 
 [project.optional-dependencies]
-hf = ["transformers>=4.57,<5", "accelerate>=1.0", "pillow", "soundfile", "scipy", "torchvision", "av", "timm", "einops"]
-benchmarks = ["numpy>=1.26", "peft>=0.18,<0.19", "nvidia-ml-py>=12"]
+hf = [
+    "transformers>=4.57,<5",
+    "accelerate>=1.0",
+    "pillow",
+    "soundfile",
+    "scipy",
+    "torchvision",
+    "av",
+    "timm",
+    "einops",
+]
 
 [project.scripts]
 nc-msi = "nc_msi.cli:main"
